@@ -497,6 +497,97 @@ def print_tables_for_ppt():
     print(rule_df.to_string(index=False))
 
 
+def predict_batch_risk(
+    df: pd.DataFrame,
+    model=None,
+    preprocessor=None,
+    label_encoder=None,
+    fuzzy_objs=None,
+    model_path: Path = MODELS_DIR / "ann_baseline.joblib",
+) -> pd.DataFrame:
+    """Memprediksi risiko & rekomendasi untuk banyak baris mahasiswa (batch CSV)."""
+    if preprocessor is None:
+        preprocessor = joblib.load(MODELS_DIR / "preprocessor.joblib")
+    if label_encoder is None:
+        label_encoder = joblib.load(MODELS_DIR / "label_encoder.joblib")
+    if model is None:
+        model = joblib.load(model_path)
+    if fuzzy_objs is None:
+        fuzzy_objs = build_fuzzy_system()
+
+    df_feat = df.drop(columns=[TARGET_COL]) if TARGET_COL in df.columns else df.copy()
+    X_proc = preprocessor.transform(df_feat)
+    probs = model.predict_proba(X_proc)
+    class_names = list(label_encoder.classes_)
+    dropout_idx = class_names.index("Dropout")
+
+    rows = []
+    for i in range(len(df_feat)):
+        row_series = df_feat.iloc[i]
+        row_probs = probs[i]
+        pred_cls = class_names[int(np.argmax(row_probs))]
+        skor_risiko = float(row_probs[dropout_idx])
+        nilai_akademik, rasio_kelulusan = extract_fuzzy_academic_indicators(row_series)
+        fuzzy_res = evaluate_fuzzy(
+            skor_risiko=skor_risiko,
+            nilai_akademik=nilai_akademik,
+            rasio_kelulusan=rasio_kelulusan,
+            fuzzy_objs=fuzzy_objs,
+        )
+        rows.append(
+            {
+                "Prediksi_ANN": pred_cls,
+                "Prob_Dropout": round(skor_risiko, 4),
+                "Prob_Enrolled": round(float(row_probs[class_names.index("Enrolled")]), 4),
+                "Prob_Graduate": round(float(row_probs[class_names.index("Graduate")]), 4),
+                "Nilai_Rata2_Sem1_2": round(nilai_akademik, 2),
+                "Rasio_Lulus_Sem1_2": round(rasio_kelulusan, 4),
+                "Skor_Urgensi_Fuzzy": fuzzy_res["skor_urgensi"],
+                "Level_Risiko": fuzzy_res["level_risiko"],
+                "Rekomendasi": fuzzy_res["rekomendasi"],
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def demo_conflict_cases(fuzzy_objs=None):
+    """Menguji 2 kasus konflik antara skor ANN dan indikator akademik (nilai + rasio lulus)."""
+    if fuzzy_objs is None:
+        fuzzy_objs = build_fuzzy_system()
+
+    print("\n=== ATURAN BATAS SKOR URGENSI -> REKOMENDASI ===")
+    print("  - Skor Urgensi < 40.0         -> Level Risiko: Rendah | Rekomendasi: Pantau berkala")
+    print("  - 40.0 <= Skor Urgensi < 70.0 -> Level Risiko: Sedang | Rekomendasi: Mentoring")
+    print("  - Skor Urgensi >= 70.0        -> Level Risiko: Tinggi | Rekomendasi: Konseling akademik intensif")
+
+    cases = [
+        (
+            "Kasus Konflik (a): Skor ANN Tinggi, tetapi Nilai & Rasio Lulus Bagus",
+            {"skor_risiko": 0.85, "nilai_akademik": 16.0, "rasio_kelulusan": 0.95},
+        ),
+        (
+            "Kasus Konflik (b): Skor ANN Rendah, tetapi Nilai & Rasio Lulus Sangat Buruk",
+            {"skor_risiko": 0.10, "nilai_akademik": 4.0, "rasio_kelulusan": 0.20},
+        ),
+    ]
+
+    print("\n=== UJI 2 KASUS KONFLIK FUZZY ===")
+    for title, inp in cases:
+        res = evaluate_fuzzy(**inp, fuzzy_objs=fuzzy_objs)
+        print(f"\n--- {title} ---")
+        print(
+            f"Input Fuzzy        : skor_risiko={inp['skor_risiko']:.2f}, "
+            f"nilai_akademik={inp['nilai_akademik']:.2f}/20, "
+            f"rasio_kelulusan={inp['rasio_kelulusan']:.2%}"
+        )
+        print(f"Skor Urgensi Fuzzy : {res['skor_urgensi']:.2f} / 100")
+        print(f"Level Risiko       : {res['level_risiko']}")
+        print(f"Rekomendasi        : {res['rekomendasi']}")
+        print("Rule Aktif         :")
+        for r in res["rule_aktif"]:
+            print(f"  - [{r['id_rule']}] (derajat={r['derajat_aktif']:.4f}) IF {r['kondisi']} -> {r['output']}")
+
+
 def demo_three_real_students(fuzzy_objs=None):
     """Menguji sistem ANN + Fuzzy pada 3 contoh mahasiswa nyata dari data uji (risiko rendah, sedang, tinggi)."""
     from sklearn.model_selection import train_test_split
@@ -554,3 +645,4 @@ if __name__ == "__main__":
     plot_file = save_membership_plots(fuzzy_objs=fuzzy_objs)
     print(f"\nPlot membership function disimpan ke: {plot_file}")
     demo_three_real_students(fuzzy_objs=fuzzy_objs)
+    demo_conflict_cases(fuzzy_objs=fuzzy_objs)
